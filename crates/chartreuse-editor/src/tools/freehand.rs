@@ -6,6 +6,7 @@ use std::marker::PhantomData;
 
 use iced::mouse::Interaction;
 
+use super::line::snap_45;
 use super::{Context, Pointer, Preview, Tool, ToolKind};
 use crate::model::{distance_to_segment, Document, Point, Shape};
 
@@ -21,6 +22,10 @@ pub const SIMPLIFY_TOLERANCE: f32 = 0.5;
 pub trait FreehandShape: fmt::Debug + 'static {
     const KIND: ToolKind;
 
+    /// Whether holding Shift draws a straight line from the press, snapped
+    /// to a multiple of 45°, instead of the dragged path.
+    const STRAIGHTENS: bool = false;
+
     /// The shape through `points` (never empty).
     fn shape(points: Vec<Point>) -> Shape;
 }
@@ -33,15 +38,32 @@ pub trait FreehandShape: fmt::Debug + 'static {
 /// raw path is previewed. Releasing [smooths](smooth) the path,
 /// [simplifies](simplify) it to within [`SIMPLIFY_TOLERANCE`] canvas pixels,
 /// and adds the result (one undo step), selected.
+///
+/// If `S` [straightens](FreehandShape::STRAIGHTENS), then while Shift is
+/// held the stroke is instead a straight line from the press toward the
+/// pointer, at the nearest multiple of 45°. The path is still recorded, so
+/// letting go of Shift before releasing brings it back.
 pub struct FreehandTool<S> {
-    points: Option<Vec<Point>>,
+    stroke: Option<Stroke>,
     shape: PhantomData<S>,
+}
+
+/// A stroke in progress.
+#[derive(Debug)]
+struct Stroke {
+    /// The recorded path (never empty).
+    points: Vec<Point>,
+    /// Where the pointer is, which may be too close to the last recorded
+    /// point to have been recorded.
+    pointer: Point,
+    /// Whether Shift is held.
+    shift: bool,
 }
 
 impl<S> Default for FreehandTool<S> {
     fn default() -> Self {
         Self {
-            points: None,
+            stroke: None,
             shape: PhantomData,
         }
     }
@@ -51,8 +73,27 @@ impl<S: FreehandShape> fmt::Debug for FreehandTool<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FreehandTool")
             .field("kind", &S::KIND)
-            .field("points", &self.points.as_ref().map(Vec::len))
+            .field("points", &self.stroke.as_ref().map(|s| s.points.len()))
+            .field("shift", &self.stroke.as_ref().map(|s| s.shift))
             .finish()
+    }
+}
+
+impl<S: FreehandShape> FreehandTool<S> {
+    /// The straight line `stroke` draws instead of its path, if Shift is
+    /// held and `S` straightens: from the press toward the pointer, snapped
+    /// to 45° (a dot if that has no length).
+    fn straight(stroke: &Stroke) -> Option<Vec<Point>> {
+        if !(S::STRAIGHTENS && stroke.shift) {
+            return None;
+        }
+        let start = stroke.points[0];
+        let end = snap_45(start, stroke.pointer);
+        Some(if end == start {
+            vec![start]
+        } else {
+            vec![start, end]
+        })
     }
 }
 
@@ -63,14 +104,24 @@ impl<S: FreehandShape> Tool for FreehandTool<S> {
 
     fn pointer(&mut self, pointer: Pointer, cx: &mut Context<'_>) {
         match pointer {
-            Pointer::Press { at, .. } => self.points = Some(vec![at]),
+            Pointer::Press { at, .. } => {
+                self.stroke = Some(Stroke {
+                    points: vec![at],
+                    pointer: at,
+                    shift: cx.shift,
+                });
+            }
             Pointer::Move { at } => {
-                if let Some(points) = &mut self.points
-                    && points
+                if let Some(stroke) = &mut self.stroke {
+                    stroke.pointer = at;
+                    stroke.shift = cx.shift;
+                    if stroke
+                        .points
                         .last()
                         .is_none_or(|last| last.distance(at) >= MIN_SPACING * cx.pixel)
-                {
-                    points.push(at);
+                    {
+                        stroke.points.push(at);
+                    }
                 }
             }
             Pointer::Release { at } => {
@@ -81,24 +132,31 @@ impl<S: FreehandShape> Tool for FreehandTool<S> {
     }
 
     fn escape(&mut self, _cx: &mut Context<'_>) -> bool {
-        self.points.take().is_some()
+        self.stroke.take().is_some()
     }
 
     fn finish(&mut self, cx: &mut Context<'_>) {
-        if let Some(points) = self.points.take() {
-            let points = simplify(&smooth(&smooth(&points)), SIMPLIFY_TOLERANCE * cx.pixel);
+        if let Some(stroke) = self.stroke.take() {
+            let points = Self::straight(&stroke).unwrap_or_else(|| {
+                simplify(
+                    &smooth(&smooth(&stroke.points)),
+                    SIMPLIFY_TOLERANCE * cx.pixel,
+                )
+            });
             let id = cx.document.add(S::shape(points), cx.style);
             cx.document.set_selection([id]);
         }
     }
 
     fn is_active(&self) -> bool {
-        self.points.is_some()
+        self.stroke.is_some()
     }
 
     fn preview(&self) -> Preview<'_> {
-        match &self.points {
-            Some(points) => Preview::New(S::shape(points.clone())),
+        match &self.stroke {
+            Some(stroke) => Preview::New(S::shape(
+                Self::straight(stroke).unwrap_or_else(|| stroke.points.clone()),
+            )),
             None => Preview::None,
         }
     }
